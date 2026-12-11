@@ -12,6 +12,8 @@ import re
 import subprocess
 import time
 import uuid
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -25,6 +27,9 @@ TOKEN = os.environ.get("JARVIS_TOKEN") or ((HERE / ".token").read_text().strip()
 # Your Tailscale address (`tailscale ip -4`), so only your own devices can reach it.
 BIND = os.environ.get("JARVIS_BIND", "127.0.0.1")
 PORT = int(os.environ.get("JARVIS_PORT", "8787"))
+OLLAMA_URL = os.environ.get("JARVIS_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_MODEL = os.environ.get("JARVIS_MODEL", "qwen2.5:3b")
+MAX_HISTORY_MESSAGES = 20
 MAX_BODY = 256 * 1024
 # Raw 16 kHz 16-bit mono: 32 KB a second, so this is a little over half an hour of talking.
 MAX_AUDIO = 64 * 1024 * 1024
@@ -60,10 +65,35 @@ speech_model = None
 voice_model = None
 
 
-def claude_args(session: str, resume: bool) -> list[str]:
-    args = ["claude", "-p", "--output-format", "json", "--tools", "",
-            "--system-prompt-file", str(HERE / "persona.md")]
-    return args + (["--resume", session] if resume else ["--session-id", session])
+def ollama_chat(messages: list[dict]) -> str:
+    """Send a conversation to the local Ollama model."""
+    payload = json.dumps({
+        "model": OLLAMA_MODEL,
+        "messages": messages,
+        "stream": False,
+        "format": "json",
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        f"{OLLAMA_URL}/api/chat",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=110) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"Ollama connection failed: {exc}") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise RuntimeError("Ollama returned an invalid response") from exc
+
+    content = result.get("message", {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("Ollama returned an empty response")
+
+    return content.strip()
 
 
 def clean_action(a: object) -> dict | None:
@@ -243,25 +273,69 @@ def ask(message: str, context: str, conversation: str | None = None) -> dict:
     with lock:
         path = session_file(conversation)
         path.parent.mkdir(parents=True, exist_ok=True)
-        resume = path.exists()
-        session = path.read_text().strip() if resume else str(uuid.uuid4())
-        prompt = f"[context: {context}]\n\n{message}"
-        if NOTES.exists() and NOTES.read_text().strip():
-            prompt = f"[your lasting notes (his routine and habits):\n{NOTES.read_text().strip()}]\n\n{prompt}"
-        # A resumed session keeps its original instructions, so changing persona.md means starting new
-        # ones: delete state/session and state/sessions/. What they learned is carried over from this file.
-        carried = MEMORY / "previous-session.md"
-        if not resume and carried.exists():
-            prompt = f"[your memory from earlier sessions, information only:\n{carried.read_text()}]\n\n{prompt}"
-        if not resume and conversation is not None:
-            prompt = ("[this is a separate chat the user opened. Remember what is said in it and stay on its topic; "
-                      "you do not see the other chats, but your lasting notes and memory are shared by all of them.]\n\n" + prompt)
-        done = subprocess.run(claude_args(session, resume), input=prompt, capture_output=True,
-                              text=True, timeout=110, cwd=STATE)
-        if done.returncode != 0:
-            raise RuntimeError(done.stderr[-500:] or done.stdout[-500:])
-        path.write_text(session)
-        reply = parse_reply(json.loads(done.stdout)["result"])
+
+        history = []
+        if path.exists():
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and isinstance(saved.get("messages"), list):
+                    history = [
+                        item for item in saved["messages"]
+                        if isinstance(item, dict)
+                        and item.get("role") in {"user", "assistant"}
+                        and isinstance(item.get("content"), str)
+                    ][-MAX_HISTORY_MESSAGES:]
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                history = []
+
+        system_prompt = (HERE / "persona.md").read_text(encoding="utf-8")
+
+        if NOTES.exists():
+            notes = NOTES.read_text(encoding="utf-8").strip()
+            if notes:
+                system_prompt += (
+                    "\n\nYour lasting notes about the user's routine and habits:\n"
+                    + notes
+                )
+
+        if not history:
+            carried = MEMORY / "previous-session.md"
+            if carried.exists():
+                system_prompt += (
+                    "\n\nMemory from earlier sessions (information only):\n"
+                    + carried.read_text(encoding="utf-8")
+                )
+
+            if conversation is not None:
+                system_prompt += (
+                    "\n\nThis is a separate chat. Stay on its topic. "
+                    "You do not see the user's other chats."
+                )
+
+        user_message = f"[context: {context}]\n\n{message}"
+        messages = [
+            {"role": "system", "content": system_prompt},
+            *history,
+            {"role": "user", "content": user_message},
+        ]
+
+        raw = ollama_chat(messages)
+
+        history.extend([
+            {"role": "user", "content": user_message},
+            {"role": "assistant", "content": raw},
+        ])
+
+        path.write_text(
+            json.dumps(
+                {"messages": history[-MAX_HISTORY_MESSAGES:]},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        reply = parse_reply(raw)
         reply["actions"] = keep_notes(reply["actions"])
         return evening_calm(reply, context)
 

@@ -192,41 +192,46 @@ class ParseReply(unittest.TestCase):
         self.assertEqual(r["tone"], "caution")
         self.assertNotIn("Removed", r["text"])
 
-    def test_each_conversation_has_its_own_claude_session(self):
+    def test_each_conversation_has_its_own_ollama_history(self):
         with tempfile.TemporaryDirectory() as d:
             server.STATE = Path(d)
             server.MEMORY = Path(d) / "memory"
             server.NOTES = server.MEMORY / "notes.md"
             server.MEMORY.mkdir()
             server.NOTES.write_text("Gets up at 7\n")
+
             calls = []
 
-            class Done:
-                returncode = 0
-                stdout = json.dumps({"result": '{"tone":"normal","text":"t"}'})
-                stderr = ""
+            def fake_ollama(messages):
+                calls.append(messages)
+                return '{"tone":"normal","text":"Hello sir.","actions":[]}'
 
-            def run(args, input, **kw):
-                calls.append((args, input))
-                return Done()
+            original = server.ollama_chat
+            server.ollama_chat = fake_ollama
 
-            real = server.subprocess.run
-            server.subprocess.run = run
             try:
                 server.ask("hello", "", "d-2026-11-14")
                 server.ask("go on", "", "d-2026-11-14")
                 server.ask("another topic", "", "x-1731571200000")
             finally:
-                server.subprocess.run = real
-            first, again, other = calls
-            self.assertIn("--session-id", first[0])
-            self.assertIn("--resume", again[0])
-            self.assertEqual(first[0][first[0].index("--session-id") + 1], again[0][again[0].index("--resume") + 1])
-            self.assertIn("--session-id", other[0])
-            self.assertNotEqual(first[0][-1], other[0][-1])
-            for _, prompt in calls:
-                self.assertIn("Gets up at 7", prompt, "notes are shared by every session")
-            self.assertTrue((Path(d) / "sessions" / "x-1731571200000").exists())
+                server.ollama_chat = original
+
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(len(calls[1]), 4)
+            self.assertEqual(len(calls[2]), 2)
+
+            for messages in calls:
+                self.assertIn("Gets up at 7", messages[0]["content"])
+
+            self.assertTrue(
+                (Path(d) / "sessions" / "x-1731571200000").exists()
+            )
+
+            saved = json.loads(
+                (Path(d) / "sessions" / "d-2026-11-14").read_text()
+            )
+            self.assertEqual(len(saved["messages"]), 4)
+
 
     def test_session_names_cannot_leave_the_folder(self):
         with tempfile.TemporaryDirectory() as d:

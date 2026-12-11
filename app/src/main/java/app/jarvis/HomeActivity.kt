@@ -83,7 +83,6 @@ class HomeActivity : Activity() {
         super.onResume()
         // Also catches what came due while the phone was off or the alarm was held back.
         Reminders.sync(this)
-        askForVault()
         render()
         wakeVoice()
         // Recents and app transitions show the system wallpaper, not this screen: make that Jarvis too.
